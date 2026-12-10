@@ -172,6 +172,88 @@ recoder.commit()
 A recoder also allows you to add imports, helper functions and the like to a patch, but you have to use `recoder.patch_module(...)` in that case.
 
 
+### Per-station hot fixes (factory-created closures)
+
+A module-level factory can create several closures from different parameter
+sets (for example one measurement callback per inspection station). Those
+closures start from the same source definition — and even share one code
+object — so a plain `Recoder` patch resolves to the shared definition and
+repaints every instance. `jurigged.StationRegistry` adds the missing
+per-instance scope: it registers the *live* callback object for each station
+id and swaps `__code__` on that one object in place. Connection handlers and
+other references keep calling the same function object, and the closure cells
+(per-instrument state) are untouched.
+
+```python
+from jurigged import StationRegistry, make_recoder
+
+def make_callback(instrument):
+    state = {"samples": 0}
+    def measure(request):
+        state["samples"] += 1
+        return {"station": instrument["id"], "n": state["samples"]}
+    return measure
+
+cb_a = make_callback({"id": "A"})
+cb_b = make_callback({"id": "B"})
+make_recoder(cb_a)  # both recoders resolve to the same source definition
+make_recoder(cb_b)
+
+stations = StationRegistry()
+stations.register("station-A", cb_a)
+stations.register("station-B", cb_b)
+
+# What the next call on A will run, the current public revision, and whether
+# a temporary fix is active.
+view = stations.inspect("station-A")
+view.effective_version        # optimistic version token (pass it back below)
+view.public_revision          # current public source revision
+view.hotfix_active            # False
+
+correction = """
+def measure(request):
+    state["samples"] += 1
+    return {"station": instrument["id"], "rule": "hot-A"}
+"""
+result = stations.apply_hotfix(
+    "station-A", correction, version=view.effective_version
+)
+assert result.ok
+cb_a({})  # -> {"station": "A", "rule": "hot-A", ...}; cb_b is unchanged
+
+# A stale token (after another release or a rebind under the same id) is
+# rejected with result.ok is False and result.status == "stale_version";
+# the active rule keeps running.
+
+# Public source changes published by the running watcher (or
+# stations.refresh_public_source("station-A")) update every callback still on
+# the public rule — including station-B and factory-new callbacks — while
+# station-A keeps its temporary rule.
+
+# Remove the temporary fix: the same callback object is repointed to the
+# newest public code, preserving its closure state.
+stations.remove_hotfix(
+    "station-A", version=stations.inspect("station-A").effective_version
+)
+```
+
+The view distinguishes the two situations with `mode` (`"public"` /
+`"temporary"`), `hotfix_active` and `public_changed_since_effective`. Every
+operation returns an `OperationResult` with an explicit `status`
+(`applied`, `removed`, `stale_version`, `invalid_code`,
+`incompatible_signature`, `station_not_found`, ...); `strict=True` raises the
+matching `StationHotfixError`. Module-level helpers on the process-wide
+registry (`register_station`, `inspect_station`, `hotfix_station`,
+`remove_station_hotfix`, `list_stations`) and the alias module
+`jurigged.stations` are also available.
+
+A threaded end-to-end acceptance scenario (blocked in-flight call, hot fix
++ watcher public release + removal while the call waits, persistent
+connections and background traffic) lives in
+[`acceptance/qc_station_acceptance.py`](acceptance/qc_station_acceptance.py);
+the deterministic test suite is `tests/test_station_hotfix.py`.
+
+
 ## Caveats
 
 Jurigged works in a surprisingly large number of situations, but there are several cases where it won't work, or where problems may arise:
