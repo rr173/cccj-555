@@ -108,3 +108,111 @@ functions (`register_station`, `inspect_station`, `hotfix_station`,
 5. The process id is unchanged throughout and the registered callback object
    identity is unchanged (only `__code__` is swapped in place), so connection
    handlers, other references and the original closure cells keep working.
+
+---
+
+# Coordinated rule-group preview and publish — sorting acceptance
+
+The second scenario lives in
+[`sorting_rule_acceptance.py`](./sorting_rule_acceptance.py) and is covered
+deterministically by `tests/test_rule_group.py` (17 tests, including the
+staged two-parked-orders scenario and a real-watcher coexistence test).
+
+The sorting service has two coordinated modules — `sort_lane.py`
+(`select_lane`) and `sort_waybill.py` (`validate_waybill`) — and a
+two-phase flow: select the lane, wait for caller-prepared scale data, then
+validate the waybill against the selected lane.  Saving the two modules
+separately with the plain file watcher produces the unsafe intermediate
+state (green lane selected while the old blue-only waybill rule is still
+live).  The new `jurigged.rule_group` interface previews a coordinated
+candidate in an isolated rule set and publishes the whole group atomically
+in the original process.
+
+## Run
+
+```bash
+/workspace/.venv/bin/python acceptance/sorting_rule_acceptance.py
+# or
+uv run python acceptance/sorting_rule_acceptance.py
+/workspace/.venv/bin/python -m pytest tests/test_rule_group.py -v
+```
+
+## Interface overview
+
+```python
+from jurigged import RuleGroupRegistry, format_rule_group_status
+
+registry = RuleGroupRegistry()
+group = registry.register_group(
+    "sorting",
+    [sort_lane.select_lane, sort_lane.lane_code, sort_waybill.validate_waybill],
+    flow=sorting_flow,          # same (rules, package) -> {"lane", "waybill"} flow as production
+)
+
+# 1. Submit a candidate for any subset of the group's functions.
+#    Changes: {module_name: {function_name: source}}; a full `def` or a
+#    bare body block (signature/defaults must stay identical).
+submission = group.submit_candidate({
+    "sort_lane":     {"select_lane": GREEN_LANE_SOURCE},
+    "sort_waybill":  {"validate_waybill": GREEN_WAYBILL_SOURCE},
+}, label="green")
+
+# 2. Preview samples through the SAME sorting flow on the candidate's
+#    isolated generation.  Returns per-sample lane/waybill results and a
+#    PreviewReceipt bound to the exact tried code and the base release.
+report = group.preview(submission.candidate, samples, flow=sorting_flow)
+assert report.ok and report.receipt
+print(report.lanes, report.waybills, report.receipt.encode())
+
+# Async single-sample trial (the flow may block on a scale-data gate):
+trial = group.start_trial(submission.candidate, sample_package, flow=sorting_flow)
+trial.wait(timeout=30)
+trial.result().receipt
+
+# 3. Confirm the receipt: the whole group swaps __code__ on the same live
+#    function objects and official release advances by one.
+result = group.confirm(report.receipt)     # also accepts the encoded token
+result.ok            # False + status="stale_receipt" if the base release
+                     # was superseded by another publish
+group.inspect()      # current official version, rules, candidates, history
+group.current_version()
+```
+
+Formal orders pin one complete generation per order:
+
+```python
+session = group.begin_session()   # at the start of the sort
+lane = session.call("sort_lane", "select_lane", package)
+scale = wait_for_scale(package)   # may block while a publish happens
+waybill = session.call("sort_waybill", "validate_waybill", package, lane, scale)
+```
+
+A session keeps the release it started on, so an order parked between the
+two phases still receives the waybill rule matching its original lane even
+after the group moves to a new release.  Preview/trial runs use their own
+immutable `RuleSet` (sandbox module globals with managed cross-references
+rewired to the candidate set); they never mutate the live modules or block
+the lock while user flow code runs.  Multiple candidates are retained and
+trialed concurrently; a late receipt whose base release is superseded is
+rejected with `stale_receipt` and can never publish its candidate directly.
+
+## Guarantees exercised by `sorting_rule_acceptance.py`
+
+1. A blue formal order and candidate X's orange sample both park after
+   lane selection on scale gates; while parked, the green candidate's
+   preview and confirm complete and 1400+ background TCP requests on
+   persistent connections succeed with zero errors.
+2. The resumed blue order gets the v1 blue-matching waybill (`WB-BL-v1`,
+   correct scale weight) although waybill validation had not run for it
+   before the publish; the resumed X sample gets its own orange pair.
+3. X's late receipt (based on release #1) is rejected `stale_receipt`
+   after green becomes release #2; X's content is not live; a fresh
+   candidate based on #2 is previewed and published as #3.
+4. Post-publish requests on the original long-lived connection select
+   green and get the new waybill with no reconnect/retry; rule function
+   object identities are unchanged (only `__code__` is swapped).
+5. Syntax errors, signature/default incompatibilities and preview runtime
+   exceptions all return explicit results while formal traffic keeps the
+   current release; the unrelated `sort_aux.py` module is still hot
+   refreshed by the running jurigged file watcher.
+
